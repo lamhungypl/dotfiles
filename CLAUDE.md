@@ -6,6 +6,8 @@ Personal dotfiles repo. Contains shell config, editor settings, and Claude Code 
 - `zshrc`, `gitconfig`, `.ideavimrc` — Shell & editor config
 - `dotAgents/` — Claude Code skills, hooks, and config (symlinked into `~/.claude/`)
 - `Install.sh`, `install_tools.sh` — Bootstrap scripts
+- `bin/` — Portable CLI scripts (bash + base OS tools only; must work on macOS and Ubuntu without Homebrew). `install_bin.sh` symlinks them into `~/.local/bin`
+  - `sysreport` — compact CPU/memory/disk/power/top-process report (`-w` watch, `-n N` list size)
 
 ## dotAgents Setup
 Run `dotAgents/setup.sh` to symlink skills, hooks, and config into `~/.claude/`.
