@@ -3,20 +3,22 @@
 # Reads the same sources as htop (top, ps, vm_stat, sysctl, pmset) non-interactively.
 #
 # Usage: sysreport [-n N] [-w [SECS]] [-h]
-#   -n N       show N entries in each top list (default 5)
-#   -w [SECS]  watch mode, refresh every SECS (default 3); Ctrl-C to quit
-#   NO_COLOR=1 disables colors
+#   -n N              show N entries in each top list (default 5; in watch mode: fits the window)
+#   -w, --watch [S]   live mode like htop: full screen, refresh every S seconds (default 2)
+#                     keys: q quit · +/- slower/faster · Ctrl-C also quits
+#   NO_COLOR=1        disables colors
 set -u
 
 TOPN=5
+TOPN_SET=0
 WATCH=0
-INTERVAL=3
+INTERVAL=2
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    -n) TOPN="${2:?-n needs a number}"; shift 2 ;;
-    -w) WATCH=1; if [[ "${2:-}" =~ ^[0-9]+$ ]]; then INTERVAL=$2; shift; fi; shift ;;
-    -h|--help) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -n) TOPN="${2:?-n needs a number}"; TOPN_SET=1; shift 2 ;;
+    -w|--watch|-l|--live) WATCH=1; if [[ "${2:-}" =~ ^[0-9]+$ ]]; then INTERVAL=$2; shift; fi; shift ;;
+    -h|--help) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "sysreport: unknown option $1" >&2; exit 2 ;;
   esac
 done
@@ -39,6 +41,23 @@ bar() {
   n=$(( (${p:-0} + 5) / 10 ))
   for ((i = 0; i < 10; i++)); do if [ $i -lt $n ]; then out+='█'; else out+='░'; fi; done
   printf '%s%s%s' "$(pc "$1")" "$out" "$X"
+}
+
+# FIT=<text cut to $2 terminal columns>, FITW=<its width in columns>.
+# CJK and emoji take 2 columns. bash 3.2 (macOS) gives the char's UTF-8 lead byte (signed),
+# bash 4+ gives its codepoint: lead >= 0xE3 or codepoint >= U+2E80 means double width.
+fitw() {
+  local s=$1 max=$2 i c cp cw
+  FIT='' FITW=0
+  for ((i = 0; i < ${#s}; i++)); do
+    c=${s:i:1}
+    printf -v cp '%d' "'$c" 2>/dev/null || cp=0
+    cw=1
+    if [ "$cp" -lt 0 ]; then [ $((cp + 256)) -ge 227 ] && cw=2
+    elif [ "$cp" -ge 11904 ]; then cw=2; fi
+    if [ $((FITW + cw)) -gt "$max" ]; then FIT+='…'; FITW=$((FITW + 1)); return; fi
+    FIT+=$c; FITW=$((FITW + cw))
+  done
 }
 
 # human-readable size from KiB
@@ -85,9 +104,10 @@ toplist() {
   procs | awk -F'\t' '{ c[$1]+=$2; m[$1]+=$3; n[$1]++ } END { for (k in c) printf "%s\t%.1f\t%d\t%d\n", k, c[k], m[k], n[k] }' \
     | sort -t$'\t' -k"$col","$col"nr | head -n "$TOPN" \
     | while IFS=$'\t' read -r name cpu rss cnt; do
-        [ ${#name} -gt 22 ] && name="${name:0:21}…"
-        local label=$name; [ "$cnt" -gt 1 ] && label="${name}×${cnt}"
-        local pad=$(( 28 - ${#label} )); [ $pad -lt 1 ] && pad=1   # ${#} counts chars, printf %-Ns counts bytes
+        fitw "$name" 21
+        local label=$FIT w=$FITW
+        [ "$cnt" -gt 1 ] && label+="×$cnt" && w=$((w + 1 + ${#cnt}))
+        local pad=$(( 28 - w )); [ $pad -lt 1 ] && pad=1   # printf %-Ns pads by bytes, not columns
         if [ "$col" = 2 ]; then printf '  %s%*s %s%5.0f%%%s  %s\n' "$label" "$pad" '' "$(pc "$cpu")" "$cpu" "$X" "$D$(hk "$rss")$X"
         else printf '  %s%*s %6s  %s\n' "$label" "$pad" '' "$(hk "$rss")" "$D${cpu%.*}% cpu$X"; fi
       done
@@ -173,10 +193,40 @@ report() {
   else local w; for w in "${warn[@]}"; do printf '%s! %s%s\n' "$Y" "$w" "$X"; done; fi
 }
 
+# Live mode: draw on the alternate screen (like htop), so the shell scrollback is untouched
+# and restored on exit. Redraws in place (cursor home + clear each line) to avoid flicker.
+watch_loop() {
+  local out key rows
+  restore() { printf '\e[?25h'; tput rmcup 2>/dev/null; [ -t 0 ] && stty "$STTY_SAVED" 2>/dev/null; }
+  trap 'restore; exit 0' INT TERM
+  trap restore EXIT
+  [ -t 0 ] && STTY_SAVED=$(stty -g) && stty -echo -icanon 2>/dev/null
+  tput smcup 2>/dev/null; printf '\e[?25l\e[2J'
+  while :; do
+    if [ "$TOPN_SET" = 0 ]; then   # size the top lists to the window
+      rows=$(tput lines 2>/dev/null || echo 24)
+      TOPN=$(( (rows - 14) / 2 )); [ "$TOPN" -lt 3 ] && TOPN=3; [ "$TOPN" -gt 20 ] && TOPN=20
+    fi
+    out=$(report)
+    printf '\e[H'
+    printf '%s\n' "$out" | while IFS= read -r line; do printf '%s\e[K\n' "$line"; done
+    printf '%severy %ss · q quit · +/- interval%s\e[K\e[J' "$D" "$INTERVAL" "$X"
+    if [ -t 0 ]; then
+      key=''
+      read -rsn1 -t "$INTERVAL" key || true
+      case "$key" in
+        q|Q) exit 0 ;;
+        +|=) INTERVAL=$((INTERVAL + 1)) ;;
+        -|_) [ "$INTERVAL" -gt 1 ] && INTERVAL=$((INTERVAL - 1)) ;;
+      esac
+    else
+      sleep "$INTERVAL"
+    fi
+  done
+}
+
 if [ "$WATCH" = 1 ]; then
-  trap 'tput cnorm 2>/dev/null; exit 0' INT TERM
-  tput civis 2>/dev/null
-  while :; do out=$(report); clear; printf '%s\n' "$out"; sleep "$INTERVAL"; done
+  watch_loop
 else
   report
 fi
