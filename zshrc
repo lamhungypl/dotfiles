@@ -217,8 +217,7 @@ fpath+=${ZDOTDIR:-~}/.zsh_functions
 
 
 
+export _ZO_DOCTOR=0  # silence zoxide "possible configuration issue" warning
 eval "$(zoxide init --cmd cd zsh)"
 
-# Added by Windsurf
-export PATH="$HOME/.codeium/windsurf/bin:$PATH"
 

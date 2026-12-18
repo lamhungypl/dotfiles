@@ -1,0 +1,232 @@
+#!/usr/bin/env bash
+# sysreport — compact system usage report (CPU, memory, disk, power, top processes).
+# Reads the same sources as htop (top, ps, vm_stat, sysctl, pmset) non-interactively.
+#
+# Usage: sysreport [-n N] [-w [SECS]] [-h]
+#   -n N              show N entries in each top list (default 5; in watch mode: fits the window)
+#   -w, --watch [S]   live mode like htop: full screen, refresh every S seconds (default 2)
+#                     keys: q quit · +/- slower/faster · Ctrl-C also quits
+#   NO_COLOR=1        disables colors
+set -u
+
+TOPN=5
+TOPN_SET=0
+WATCH=0
+INTERVAL=2
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -n) TOPN="${2:?-n needs a number}"; TOPN_SET=1; shift 2 ;;
+    -w|--watch|-l|--live) WATCH=1; if [[ "${2:-}" =~ ^[0-9]+$ ]]; then INTERVAL=$2; shift; fi; shift ;;
+    -h|--help) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "sysreport: unknown option $1" >&2; exit 2 ;;
+  esac
+done
+
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  R=$'\e[31m' G=$'\e[32m' Y=$'\e[33m' D=$'\e[2m' B=$'\e[1m' X=$'\e[0m'
+else
+  R='' G='' Y='' D='' B='' X=''
+fi
+
+OS=$(uname -s)
+
+# color for a percentage: <60 green, <85 yellow, else red
+pc() { local p=${1%.*}; if [ "${p:-0}" -ge 85 ]; then printf %s "$R"; elif [ "${p:-0}" -ge 60 ]; then printf %s "$Y"; else printf %s "$G"; fi; }
+
+# 10-cell bar for a percentage
+bar() {
+  local p=${1%.*} n i out=''
+  [ "${p:-0}" -gt 100 ] && p=100
+  n=$(( (${p:-0} + 5) / 10 ))
+  for ((i = 0; i < 10; i++)); do if [ $i -lt $n ]; then out+='█'; else out+='░'; fi; done
+  printf '%s%s%s' "$(pc "$1")" "$out" "$X"
+}
+
+# FIT=<text cut to $2 terminal columns>, FITW=<its width in columns>.
+# CJK and emoji take 2 columns. bash 3.2 (macOS) gives the char's UTF-8 lead byte (signed),
+# bash 4+ gives its codepoint: lead >= 0xE3 or codepoint >= U+2E80 means double width.
+fitw() {
+  local s=$1 max=$2 i c cp cw
+  FIT='' FITW=0
+  for ((i = 0; i < ${#s}; i++)); do
+    c=${s:i:1}
+    printf -v cp '%d' "'$c" 2>/dev/null || cp=0
+    cw=1
+    if [ "$cp" -lt 0 ]; then [ $((cp + 256)) -ge 227 ] && cw=2
+    elif [ "$cp" -ge 11904 ]; then cw=2; fi
+    if [ $((FITW + cw)) -gt "$max" ]; then FIT+='…'; FITW=$((FITW + 1)); return; fi
+    FIT+=$c; FITW=$((FITW + cw))
+  done
+}
+
+# human-readable size from KiB
+hk() { awk -v k="$1" 'BEGIN{ if (k>=1048576) printf "%.1fG", k/1048576; else if (k>=1024) printf "%.0fM", k/1024; else printf "%dK", k }'; }
+
+# Process list as "name<TAB>cpu<TAB>rss_kib", with interpreter processes (node, python…)
+# named after the script/package they run, e.g. node → vite, playwright.
+procs() {
+  ps -Ao %cpu=,rss=,command= 2>/dev/null | awk '
+    function base(p) { sub(/.*\//, "", p); return p }
+    {
+      cpu = $1; rss = $2
+      $1 = ""; $2 = ""; sub(/^ +/, "")
+      cmd = $0
+      # executable name: strip args. macOS app binaries may contain spaces
+      # ("Google Chrome Helper (Renderer)"), so take everything up to the first " -" flag,
+      # then fold helper processes into their app ("Google Chrome").
+      if (match(cmd, /\.app\/Contents\/MacOS\//)) {
+        exe = substr(cmd, RSTART + RLENGTH); sub(/ +-.*/, "", exe)
+        sub(/ \(.*\)$/, "", exe); sub(/ Helper$/, "", exe)
+      } else if (match(cmd, /^\/.*\/[^\/]+\.app\//)) {   # other binaries inside a bundle → app name
+        exe = substr(cmd, 1, RLENGTH - 5); exe = base(exe)
+      } else { split(cmd, a, " "); exe = base(a[1]) }
+      name = exe
+      if (exe ~ /^(node|bun|deno|python[0-9.]*|ruby|java|perl)$/) {
+        n = split(cmd, a, " ")
+        for (i = 2; i <= n; i++) {
+          if (a[i] ~ /^-/) continue
+          if (match(a[i], /node_modules\/(\.pnpm\/)?(@[^\/]+\/)?[^\/@]+/)) {
+            pkg = substr(a[i], RSTART, RLENGTH); name = base(pkg)
+          } else name = base(a[i])
+          name = exe ":" name
+          break
+        }
+      }
+      sub(/-shell$/, "", name)
+      printf "%s\t%s\t%s\n", name, cpu, rss
+    }'
+}
+
+# Group by name, sort by column (2=cpu, 3=rss), print top N as "name(count) value"
+toplist() {
+  local col=$1
+  procs | awk -F'\t' '{ c[$1]+=$2; m[$1]+=$3; n[$1]++ } END { for (k in c) printf "%s\t%.1f\t%d\t%d\n", k, c[k], m[k], n[k] }' \
+    | sort -t$'\t' -k"$col","$col"nr | head -n "$TOPN" \
+    | while IFS=$'\t' read -r name cpu rss cnt; do
+        fitw "$name" 21
+        local label=$FIT w=$FITW
+        [ "$cnt" -gt 1 ] && label+="×$cnt" && w=$((w + 1 + ${#cnt}))
+        local pad=$(( 28 - w )); [ $pad -lt 1 ] && pad=1   # printf %-Ns pads by bytes, not columns
+        if [ "$col" = 2 ]; then printf '  %s%*s %s%5.0f%%%s  %s\n' "$label" "$pad" '' "$(pc "$cpu")" "$cpu" "$X" "$D$(hk "$rss")$X"
+        else printf '  %s%*s %6s  %s\n' "$label" "$pad" '' "$(hk "$rss")" "$D${cpu%.*}% cpu$X"; fi
+      done
+}
+
+report() {
+  local warn=() ncpu model up load1 load5 load15 cpu
+  local mem_total_k mem_used_k mem_pct swap_used swap_total swap_pct pressure
+  local disk_mnt disk_pct disk_used_k disk_total_k pwr therm
+
+  if [ "$OS" = Darwin ]; then
+    ncpu=$(sysctl -n hw.ncpu)
+    model=$(sysctl -n machdep.cpu.brand_string 2>/dev/null)
+    read -r load1 load5 load15 < <(sysctl -n vm.loadavg | tr -d '{}')
+    cpu=$(top -l 2 -s 1 -n 0 2>/dev/null | awk '/CPU usage/ { idle=$7 } END { sub(/%/, "", idle); printf "%.0f", 100-idle }')
+
+    mem_total_k=$(( $(sysctl -n hw.memsize) / 1024 ))
+    # "Memory Used" as Activity Monitor shows it: app (anon - purgeable) + wired + compressed
+    mem_used_k=$(vm_stat | awk '
+      /page size of/ { ps = $8 }
+      /^Anonymous pages/ { an = $3 } /^Pages purgeable/ { pu = $3 }
+      /^Pages wired down/ { wi = $4 } /^Pages occupied by compressor/ { co = $5 }
+      END { printf "%d", (an - pu + wi + co) * ps / 1024 }')
+    read -r swap_total swap_used < <(sysctl -n vm.swapusage | awk '{ gsub(/M/, ""); printf "%d %d", $3*1024, $6*1024 }')
+    case $(sysctl -n kern.memorystatus_vm_pressure_level 2>/dev/null) in
+      1) pressure="${G}normal${X}" ;; 2) pressure="${Y}warn${X}"; warn+=("memory pressure: warn") ;;
+      4) pressure="${R}critical${X}"; warn+=("memory pressure: CRITICAL") ;; *) pressure="?" ;;
+    esac
+
+    disk_mnt=/System/Volumes/Data; [ -d "$disk_mnt" ] || disk_mnt=/
+
+    pwr=$(pmset -g batt 2>/dev/null | awk -F'[;\t]' '
+      NR==1 { src = ($0 ~ /AC Power/) ? "AC" : "battery" }
+      /InternalBattery/ { st = ($4 != "") ? $4 : $3; sub(/ *present:.*/, "", st); gsub(/^ +| +$/, "", st); printf "%s · %s %s", src, $2, st; found=1 }
+      END { if (!found) printf "%s", src }')
+    therm=$(pmset -g therm 2>/dev/null)
+    if echo "$therm" | grep -q "No thermal warning level"; then therm="${G}nominal${X}"
+    elif [ -z "$therm" ]; then therm="?"
+    else therm="${R}$(echo "$therm" | grep -i 'level' | head -1 | sed 's/^ *//')${X}"; warn+=("thermal warning recorded"); fi
+  else
+    ncpu=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN)
+    model=$(awk -F': ' '/model name/ { print $2; exit }' /proc/cpuinfo 2>/dev/null)
+    read -r load1 load5 load15 _ < /proc/loadavg
+    cpu=$( { head -1 /proc/stat; sleep 1; head -1 /proc/stat; } | awk '
+      { t=0; for (i=2; i<=NF; i++) t+=$i; id=$5+$6; if (NR==1) { t1=t; i1=id } else printf "%.0f", 100*(1-(id-i1)/(t-t1)) }')
+    mem_total_k=$(awk '/^MemTotal/ { print $2 }' /proc/meminfo)
+    mem_used_k=$(( mem_total_k - $(awk '/^MemAvailable/ { print $2 }' /proc/meminfo) ))
+    swap_total=$(awk '/^SwapTotal/ { print $2 }' /proc/meminfo)
+    swap_used=$(( swap_total - $(awk '/^SwapFree/ { print $2 }' /proc/meminfo) ))
+    pressure=$(awk '/^some/ { split($2, a, "="); print "psi " a[2] "%" }' /proc/pressure/memory 2>/dev/null)
+    disk_mnt=/
+    pwr=$(cat /sys/class/power_supply/BAT*/capacity 2>/dev/null | head -1); [ -n "$pwr" ] && pwr="battery $pwr%"
+    therm=$(awk '{ m = ($1 > m) ? $1 : m } END { if (m) printf "%.0f°C", m/1000 }' /sys/class/thermal/thermal_zone*/temp 2>/dev/null)
+  fi
+
+  up=$(uptime | sed -E 's/.*up +//; s/, *[0-9]+ users?.*//; s/,  *load.*//')
+  read -r disk_total_k disk_used_k disk_pct < <(df -kP "$disk_mnt" | awk 'NR==2 { sub(/%/, "", $5); print $2, $3, $5 }')
+  # On APFS, "used" excludes other volumes; derive it from free space so it matches Finder.
+  [ "$OS" = Darwin ] && disk_used_k=$(df -kP "$disk_mnt" | awk 'NR==2 { print $2 - $4 }') \
+    && disk_pct=$(( disk_used_k * 100 / disk_total_k ))
+
+  mem_pct=$(( mem_used_k * 100 / mem_total_k ))
+  swap_pct=0; [ "${swap_total:-0}" -gt 0 ] && swap_pct=$(( swap_used * 100 / swap_total ))
+  local load_ratio; load_ratio=$(awk -v l="$load1" -v n="$ncpu" 'BEGIN { printf "%.1f", l/n }')
+
+  awk -v r="$load_ratio" 'BEGIN { exit !(r > 1.0) }' && warn+=("load ${load1} > ${ncpu} cores (${load_ratio}×)")
+  [ "$mem_pct" -ge 90 ] && warn+=("memory ${mem_pct}% used")
+  [ "$swap_pct" -ge 75 ] && warn+=("swap ${swap_pct}% full")
+  [ "$disk_pct" -ge 85 ] && warn+=("disk ${disk_pct}% full")
+
+  printf '%ssysreport%s %s%s · %s cores · up %s%s  %s\n' "$B" "$X" "$D" "$model" "$ncpu" "$up" "$X" "$(date +%H:%M:%S)"
+  printf '%-5s %s %s%4s%%%s  load %s %s %s %s(%s×)%s\n' CPU "$(bar "$cpu")" "$(pc "$cpu")" "$cpu" "$X" "$load1" "$load5" "$load15" "$D" "$load_ratio" "$X"
+  printf '%-5s %s %s%4s%%%s  %s/%s  pressure %s\n' MEM "$(bar "$mem_pct")" "$(pc "$mem_pct")" "$mem_pct" "$X" "$(hk "$mem_used_k")" "$(hk "$mem_total_k")" "${pressure:-?}"
+  [ "${swap_total:-0}" -gt 0 ] && \
+  printf '%-5s %s %s%4s%%%s  %s/%s\n' SWAP "$(bar "$swap_pct")" "$(pc "$swap_pct")" "$swap_pct" "$X" "$(hk "$swap_used")" "$(hk "$swap_total")"
+  printf '%-5s %s %s%4s%%%s  %s/%s free %s\n' DISK "$(bar "$disk_pct")" "$(pc "$disk_pct")" "$disk_pct" "$X" "$(hk "$disk_used_k")" "$(hk "$disk_total_k")" "$(hk $(( disk_total_k - disk_used_k )))"
+  printf '%-5s %s  thermal %s\n' PWR "${pwr:-n/a}" "${therm:-n/a}"
+
+  printf '%sTOP CPU%s\n' "$B" "$X"; toplist 2
+  printf '%sTOP MEM%s\n' "$B" "$X"; toplist 3
+
+  if [ ${#warn[@]} -eq 0 ]; then printf '%s✓ all good%s\n' "$G" "$X"
+  else local w; for w in "${warn[@]}"; do printf '%s! %s%s\n' "$Y" "$w" "$X"; done; fi
+}
+
+# Live mode: draw on the alternate screen (like htop), so the shell scrollback is untouched
+# and restored on exit. Redraws in place (cursor home + clear each line) to avoid flicker.
+watch_loop() {
+  local out key rows
+  restore() { printf '\e[?25h'; tput rmcup 2>/dev/null; [ -t 0 ] && stty "$STTY_SAVED" 2>/dev/null; }
+  trap 'restore; exit 0' INT TERM
+  trap restore EXIT
+  [ -t 0 ] && STTY_SAVED=$(stty -g) && stty -echo -icanon 2>/dev/null
+  tput smcup 2>/dev/null; printf '\e[?25l\e[2J'
+  while :; do
+    if [ "$TOPN_SET" = 0 ]; then   # size the top lists to the window
+      rows=$(tput lines 2>/dev/null || echo 24)
+      TOPN=$(( (rows - 14) / 2 )); [ "$TOPN" -lt 3 ] && TOPN=3; [ "$TOPN" -gt 20 ] && TOPN=20
+    fi
+    out=$(report)
+    printf '\e[H'
+    printf '%s\n' "$out" | while IFS= read -r line; do printf '%s\e[K\n' "$line"; done
+    printf '%severy %ss · q quit · +/- interval%s\e[K\e[J' "$D" "$INTERVAL" "$X"
+    if [ -t 0 ]; then
+      key=''
+      read -rsn1 -t "$INTERVAL" key || true
+      case "$key" in
+        q|Q) exit 0 ;;
+        +|=) INTERVAL=$((INTERVAL + 1)) ;;
+        -|_) [ "$INTERVAL" -gt 1 ] && INTERVAL=$((INTERVAL - 1)) ;;
+      esac
+    else
+      sleep "$INTERVAL"
+    fi
+  done
+}
+
+if [ "$WATCH" = 1 ]; then
+  watch_loop
+else
+  report
+fi
