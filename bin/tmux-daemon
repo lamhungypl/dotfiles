@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# tmux-daemon — run the tmux server as an OS service, so it outlives the terminal app.
+#
+# Why: a tmux server started from a terminal belongs to that app's process
+# group of jobs (macOS "coalition", Linux cgroup/scope). Moving it to PID 1
+# doesn't take it out of that group, so when the app is force-quit or killed for
+# lack of memory, the server and every pane go with it. A launchd agent (macOS)
+# or systemd user service (Linux) gives the server its own group and restarts it
+# if it dies.
+#
+#   tmux-daemon install    write + load the service (idempotent)
+#   tmux-daemon uninstall  stop + remove the service (running sessions die)
+#   tmux-daemon status     show service state and sessions
+#   tmux-daemon run        what the service runs (don't call by hand)
+#
+# Portable: bash 3.2 + base OS tools; macOS (launchd) and Linux (systemd --user).
+set -eu
+
+LABEL=local.tmux.server
+SELF=$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")
+[ -L "$0" ] && SELF=$(readlink "$0")   # keep the path stable if invoked via ~/.local/bin symlink
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+UNIT="$UNIT_DIR/tmux.service"
+
+die() { echo "tmux-daemon: $*" >&2; exit 1; }
+
+find_tmux() {
+  local t
+  t=$(command -v tmux 2>/dev/null || true)
+  for c in "$t" /opt/homebrew/bin/tmux /usr/local/bin/tmux /home/linuxbrew/.linuxbrew/bin/tmux /usr/bin/tmux; do
+    [ -n "$c" ] && [ -x "$c" ] && { echo "$c"; return; }
+  done
+  die "tmux not found"
+}
+
+cmd_run() {
+  local tmux; tmux=$(find_tmux)
+  # A server started some other way (e.g. by typing `tmux` before this service
+  # existed) may still own the socket. Wait for it to go, then take over:
+  # starting a second server on the same socket would just fail and retry.
+  while "$tmux" list-sessions >/dev/null 2>&1; do sleep 15; done
+  # -D: stay in the foreground (the service manager supervises it) and keep
+  # the server alive with zero sessions (exit-empty off).
+  exec "$tmux" -D
+}
+
+install_macos() {
+  local tmux; tmux=$(find_tmux)
+  mkdir -p "$(dirname "$PLIST")"
+  cat >"$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key>
+  <array><string>/bin/bash</string><string>$SELF</string><string>run</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>5</integer>
+  <!-- Interactive: app-like priority, so memory pressure kills it later than background jobs -->
+  <key>ProcessType</key><string>Interactive</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>$(dirname "$tmux"):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>LANG</key><string>${LANG:-en_US.UTF-8}</string>
+    <key>SHELL</key><string>${SHELL:-/bin/zsh}</string>
+  </dict>
+  <key>StandardErrorPath</key><string>/tmp/$LABEL.$(id -u).log</string>
+</dict>
+</plist>
+EOF
+  local dom="gui/$(id -u)"
+  launchctl bootout "$dom/$LABEL" 2>/dev/null || true
+  launchctl bootstrap "$dom" "$PLIST"
+  echo "loaded $PLIST"
+}
+
+install_linux() {
+  command -v systemctl >/dev/null 2>&1 || die "no systemctl; start the server with: setsid -f tmux -D"
+  local tmux; tmux=$(find_tmux)
+  mkdir -p "$UNIT_DIR"
+  cat >"$UNIT" <<EOF
+[Unit]
+Description=tmux server (outlives the terminal app)
+
+[Service]
+Type=simple
+ExecStart=/bin/bash $SELF run
+Restart=always
+RestartSec=5
+Environment=PATH=$(dirname "$tmux"):/usr/local/bin:/usr/bin:/bin
+Environment=LANG=${LANG:-C.UTF-8}
+Environment=SHELL=${SHELL:-/bin/bash}
+
+[Install]
+WantedBy=default.target
+EOF
+  systemctl --user daemon-reload
+  systemctl --user enable --now tmux.service
+  echo "enabled $UNIT"
+  echo "tip: 'loginctl enable-linger $USER' keeps it running after logout (SSH boxes)."
+}
+
+cmd_install() {
+  case "$(uname -s)" in
+    Darwin) install_macos ;;
+    Linux)  install_linux ;;
+    *) die "unsupported OS: $(uname -s)" ;;
+  esac
+  if "$(find_tmux)" list-sessions >/dev/null 2>&1; then
+    echo
+    echo "note: a tmux server is already running outside the service; it is still tied to"
+    echo "      the terminal that started it. The service takes over once it exits."
+    echo "      When ready: save work, 'tmux kill-server', then run 'tmux' again."
+  fi
+}
+
+cmd_uninstall() {
+  case "$(uname -s)" in
+    Darwin) launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true; rm -f "$PLIST"; echo "removed $PLIST" ;;
+    Linux)  systemctl --user disable --now tmux.service 2>/dev/null || true; rm -f "$UNIT"
+            systemctl --user daemon-reload 2>/dev/null || true; echo "removed $UNIT" ;;
+  esac
+}
+
+cmd_status() {
+  case "$(uname -s)" in
+    Darwin) launchctl print "gui/$(id -u)/$LABEL" 2>/dev/null | grep -E '^\s*(state|pid|last exit code) =' || echo "service not loaded" ;;
+    Linux)  systemctl --user --no-pager status tmux.service 2>/dev/null | head -5 || echo "service not installed" ;;
+  esac
+  echo "--- sessions"
+  "$(find_tmux)" list-sessions 2>&1 || true
+}
+
+case "${1:-}" in
+  install)   cmd_install ;;
+  uninstall) cmd_uninstall ;;
+  status)    cmd_status ;;
+  run)       cmd_run ;;
+  *) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
