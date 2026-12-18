@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# install-fonts — install MesloLGS NF (the powerlevel10k terminal font) for the current user.
+# Same 4 .ttf files everywhere (arch-independent: Intel Mac, Apple Silicon, Ubuntu); only the
+# target dir differs. Needs curl only — no Homebrew. Safe to re-run (skips files already there).
+#
+# Usage: install-fonts
+set -eu
+
+BASE="https://github.com/romkatv/powerlevel10k-media/raw/master"
+FILES=("MesloLGS NF Regular.ttf" "MesloLGS NF Bold.ttf" "MesloLGS NF Italic.ttf" "MesloLGS NF Bold Italic.ttf")
+
+case "$(uname -s)" in
+  Darwin) DEST="$HOME/Library/Fonts" ;;
+  Linux)  DEST="${XDG_DATA_HOME:-$HOME/.local/share}/fonts" ;;
+  *) echo "unsupported OS: $(uname -s)" >&2; exit 1 ;;
+esac
+mkdir -p "$DEST"
+
+for f in "${FILES[@]}"; do
+  if [ -s "$DEST/$f" ]; then
+    echo "skip  $f (already installed)"
+    continue
+  fi
+  echo "get   $f"
+  curl -fsSL -o "$DEST/$f.tmp" "$BASE/${f// /%20}"
+  mv "$DEST/$f.tmp" "$DEST/$f"
+done
+
+# Linux needs the font cache refreshed; macOS picks up ~/Library/Fonts automatically.
+if [ "$(uname -s)" = Linux ] && command -v fc-cache >/dev/null 2>&1; then
+  fc-cache -f "$DEST"
+fi
+
+echo "done  -> $DEST (restart the terminal app to pick up the font)"
