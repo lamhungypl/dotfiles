@@ -9,6 +9,7 @@ Personal dotfiles repo. Contains shell config, editor settings, and Claude Code 
 - `bin/` — Portable CLI scripts (bash + base OS tools only; must work on macOS and Ubuntu without Homebrew). `install_bin.sh` symlinks them into `~/.local/bin`
   - `sysreport` — compact CPU/memory/disk/power/top-process report (`-w` watch, `-n N` list size)
   - `tmux-daemon` — run the tmux server as a launchd agent / systemd user service so it survives the terminal app being force-quit or OOM-killed (`install`, `status`, `uninstall`)
+  - `clamshell-awake` — keep a MacBook awake with the lid closed for Tailscale/RustDesk/SSH access (macOS only; `on`, `off`, `status`; `on`/`off` need sudo)
 
 ## dotAgents Setup
 Run `dotAgents/setup.sh` to symlink skills, hooks, and config into `~/.claude/`.

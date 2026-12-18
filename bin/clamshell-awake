@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# clamshell-awake — keep a MacBook awake (and reachable over Tailscale/RustDesk/SSH)
+# with the lid closed.
+#
+# Why: macOS only stays awake in clamshell mode when ALL of these hold: on AC power,
+# an external display is active, and an external keyboard/mouse is connected (Intel
+# is stricter about this than Apple Silicon). Miss one — e.g. an HDMI dongle with no
+# real display, or no keyboard — and closing the lid sleeps the Mac and drops every
+# remote session. `pmset disablesleep 1` skips those conditions entirely.
+#
+#   clamshell-awake on      tune AC power settings + disable sleep (needs sudo)
+#   clamshell-awake off     restore normal lid-close sleep (needs sudo)
+#   clamshell-awake status  show sleep settings, power source, remote-access checks
+#
+# Note: disablesleep is global (also on battery); `on` warns when unplugged.
+#
+# Portable: bash 3.2 + base macOS tools. macOS only (pmset).
+set -eu
+
+die() { echo "clamshell-awake: $*" >&2; exit 1; }
+[ "$(uname -s)" = Darwin ] || die "macOS only (uses pmset)"
+
+power_source() { pmset -g ps | head -1 | sed -E "s/.*'(.*)'.*/\1/"; }
+
+disablesleep_state() {
+  # `pmset -g` prints "SleepDisabled 1" when active, nothing when off.
+  pmset -g | awk '/SleepDisabled/ {print $2; f=1} END {if (!f) print 0}'
+}
+
+cmd_on() {
+  echo "Applying AC power settings (sudo)..."
+  # sleep 0: never idle-sleep; womp: wake for network access; powernap 0 avoids
+  # dark-wake churn; standby/autopoweroff 0: never drop into hibernate while "asleep".
+  sudo pmset -c sleep 0 disksleep 0 womp 1 powernap 0 tcpkeepalive 1 standby 0 autopoweroff 0
+  sudo pmset -a disablesleep 1
+  echo "ok — lid-close no longer sleeps this Mac."
+  [ "$(power_source)" = "AC Power" ] || echo "warning: on battery right now; a closed, awake Mac in a bag gets hot. Run 'clamshell-awake off' before unplugging."
+  echo "Reminder: disablesleep also applies on battery. Undo with: clamshell-awake off"
+}
+
+cmd_off() {
+  sudo pmset -a disablesleep 0
+  sudo pmset -c sleep 10 powernap 1 standby 1 autopoweroff 1
+  echo "ok — normal sleep behaviour restored (AC idle sleep: 10 min)."
+}
+
+cmd_status() {
+  local cpu; cpu=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo unknown)
+  echo "machine        $cpu"
+  echo "power source   $(power_source)"
+  echo "disablesleep   $([ "$(disablesleep_state)" = 1 ] && echo ON || echo off)"
+  pmset -g custom | awk '
+    /^AC Power/ {s="AC"} /^Battery Power/ {s="Battery"}
+    /^ (sleep|displaysleep|womp|powernap|tcpkeepalive|standby)[ ]/ {printf "%-8s %-14s %s\n", s, $1, $2}'
+  echo
+  echo "sleep blockers:"
+  pmset -g assertions | awk '/PreventUserIdleSystemSleep|PreventSystemSleep/ && $2 != 0 {print "  " $0}' | head -5
+  echo
+  echo "remote access:"
+  if command -v tailscale >/dev/null 2>&1 || [ -x /Applications/Tailscale.app/Contents/MacOS/Tailscale ]; then
+    pgrep -qf Tailscale && echo "  tailscale    running" || echo "  tailscale    NOT running (log in / enable launch at login)"
+  else
+    echo "  tailscale    not installed"
+  fi
+  pgrep -qf RustDesk && echo "  rustdesk     running" || echo "  rustdesk     NOT running"
+  if fdesetup status 2>/dev/null | grep -q "is On"; then
+    echo "  filevault    ON — after a reboot nothing starts until someone types the password"
+  else
+    echo "  filevault    off"
+  fi
+  echo "  display      $(system_profiler SPDisplaysDataType 2>/dev/null | grep -c 'Resolution') active (headless? use an HDMI dummy plug for RustDesk)"
+}
+
+case "${1:-status}" in
+  on)     cmd_on ;;
+  off)    cmd_off ;;
+  status) cmd_status ;;
+  -h|--help|help) sed -n '2,/^set -eu/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//' ;;
+  *)      die "usage: clamshell-awake [on|off|status]" ;;
+esac
