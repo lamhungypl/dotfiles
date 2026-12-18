@@ -6,6 +6,7 @@ Personal dotfiles repo. Contains shell config, editor settings, and Claude Code 
 - `zshrc`, `gitconfig`, `.ideavimrc` — Shell & editor config
 - `dotAgents/` — Claude Code skills, hooks, and config (symlinked into `~/.claude/`)
 - `Install.sh`, `install_tools.sh` — Bootstrap scripts
+- `p10k/` — powerlevel10k prompt config split in two: `base.zsh` (shared layout, classic colours) + `rainbow.zsh` (colour-only overrides, sourced after base). `p10k/install.sh [rainbow]` writes a `~/.p10k.zsh` stub that sources them; `p10k configure` rewrites `base.zsh`
 - `bin/` — Portable CLI scripts (bash + base OS tools only; must work on macOS and Ubuntu without Homebrew). `install_bin.sh` symlinks them into `~/.local/bin`
   - `sysreport` — compact CPU/memory/disk/power/top-process report (`-w` watch, `-n N` list size)
   - `tmux-daemon` — run the tmux server as a launchd agent / systemd user service so it survives the terminal app being force-quit or OOM-killed (`install`, `status`, `uninstall`)
