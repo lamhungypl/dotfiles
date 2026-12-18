@@ -8,11 +8,13 @@
 # real display, or no keyboard — and closing the lid sleeps the Mac and drops every
 # remote session. `pmset disablesleep 1` skips those conditions entirely.
 #
-#   clamshell-awake on      tune AC power settings + disable sleep (needs sudo)
-#   clamshell-awake off     restore normal lid-close sleep (needs sudo)
+#   clamshell-awake on      install a watcher: awake with lid closed on AC, normal sleep on battery
+#   clamshell-awake off     remove the watcher and restore normal sleep (needs sudo)
 #   clamshell-awake status  show sleep settings, power source, remote-access checks
 #
-# Note: disablesleep is global (also on battery); `on` warns when unplugged.
+# disablesleep is a global switch with no AC-only variant, so `on` installs a root
+# LaunchDaemon that flips it with the power source (checked every 10s). The
+# daemon's command lives inside the root-owned plist, not in this user-writable file.
 #
 # Portable: bash 3.2 + base macOS tools. macOS only (pmset).
 set -eu
@@ -27,21 +29,43 @@ disablesleep_state() {
   pmset -g | awk '/SleepDisabled/ {print $2; f=1} END {if (!f) print 0}'
 }
 
+LABEL=local.clamshell-awake
+PLIST=/Library/LaunchDaemons/$LABEL.plist
+
 cmd_on() {
-  echo "Applying AC power settings (sudo)..."
-  # sleep 0: never idle-sleep; womp: wake for network access; powernap 0 avoids
-  # dark-wake churn; standby/autopoweroff 0: never drop into hibernate while "asleep".
+  echo "Installing power-source watcher (sudo)..."
+  # AC: never idle-sleep, wake on network, no dark-wake churn, never hibernate.
   sudo pmset -c sleep 0 disksleep 0 womp 1 powernap 0 tcpkeepalive 1 standby 0 autopoweroff 0
-  sudo pmset -a disablesleep 1
-  echo "ok — lid-close no longer sleeps this Mac."
-  [ "$(power_source)" = "AC Power" ] || echo "warning: on battery right now; a closed, awake Mac in a bag gets hot. Run 'clamshell-awake off' before unplugging."
-  echo "Reminder: disablesleep also applies on battery. Undo with: clamshell-awake off"
+  # Battery: normal sleep, untouched by the watcher below.
+  sudo pmset -b sleep 1 disablesleep 0
+  sudo tee "$PLIST" >/dev/null <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string><string>-c</string>
+    <string>last=; while :; do if /usr/bin/pmset -g ps | /usr/bin/head -1 | /usr/bin/grep -q "AC Power"; then want=1; else want=0; fi; if [ "\$want" != "\$last" ]; then /usr/bin/pmset -a disablesleep \$want; last=\$want; fi; /bin/sleep 10; done</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+</dict>
+</plist>
+EOF
+  sudo chown root:wheel "$PLIST"; sudo chmod 644 "$PLIST"
+  sudo launchctl bootout "system/$LABEL" 2>/dev/null || true
+  sudo launchctl bootstrap system "$PLIST"
+  echo "ok — on AC: awake with lid closed. On battery: sleeps normally."
 }
 
 cmd_off() {
+  sudo launchctl bootout "system/$LABEL" 2>/dev/null || true
+  sudo rm -f "$PLIST"
   sudo pmset -a disablesleep 0
   sudo pmset -c sleep 10 powernap 1 standby 1 autopoweroff 1
-  echo "ok — normal sleep behaviour restored (AC idle sleep: 10 min)."
+  echo "ok — watcher removed, normal sleep behaviour restored (AC idle sleep: 10 min)."
 }
 
 cmd_status() {
@@ -49,6 +73,7 @@ cmd_status() {
   echo "machine        $cpu"
   echo "power source   $(power_source)"
   echo "disablesleep   $([ "$(disablesleep_state)" = 1 ] && echo ON || echo off)"
+  echo "watcher        $([ -f "$PLIST" ] && echo installed || echo "not installed")"
   pmset -g custom | awk '
     /^AC Power/ {s="AC"} /^Battery Power/ {s="Battery"}
     /^ (sleep|displaysleep|womp|powernap|tcpkeepalive|standby)[ ]/ {printf "%-8s %-14s %s\n", s, $1, $2}'
