@@ -206,10 +206,14 @@ load-nvmrc
 # ~/.p10k.zsh sets INSTANT_PROMPT=verbose; re-disable on MSYS2/Cygwin (see top of file).
 [[ $OSTYPE == (msys|cygwin)* ]] && typeset -g POWERLEVEL9K_INSTANT_PROMPT=off
 
-# Set PATH, MANPATH, etc., for Homebrew.
-
-
-eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+# Set PATH, MANPATH, etc., for Homebrew, if installed (Apple Silicon, Intel Mac, Linux).
+for _brew in /opt/homebrew/bin/brew /usr/local/bin/brew /home/linuxbrew/.linuxbrew/bin/brew; do
+  if [[ -x $_brew ]]; then
+    eval "$($_brew shellenv)"
+    break
+  fi
+done
+unset _brew
 
 
 # alacritty zsh shell completion
