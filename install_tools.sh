@@ -4,7 +4,12 @@
 
 # omz reload
 
-brew install neovim ripgrep zoxide fzf
+# Homebrew if present, otherwise straight from GitHub releases into ~/.local/bin
+if command -v brew >/dev/null 2>&1; then
+  brew install neovim ripgrep zoxide fzf
+else
+  bash "$(dirname "$0")/bin/install-cli-tools"
+fi
 
 git clone --depth=1 https://github.com/romkatv/powerlevel10k.git "${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/themes/powerlevel10k"
 

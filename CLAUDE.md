@@ -11,6 +11,7 @@ Personal dotfiles repo. Contains shell config, editor settings, and Claude Code 
   - `sysreport` — compact CPU/memory/disk/power/top-process report (`-w` watch, `-n N` list size)
   - `tmux-daemon` — run the tmux server as a launchd agent / systemd user service so it survives the terminal app being force-quit or OOM-killed (`install`, `status`, `uninstall`)
   - `install-fonts` — install MesloLGS NF (powerlevel10k font) into `~/Library/Fonts` (macOS) or `~/.local/share/fonts` (Linux); curl only, same files on Intel/Apple Silicon/Ubuntu
+  - `install-cli-tools` — install neovim, ripgrep, zoxide, fzf from their latest GitHub releases into `~/.local/bin` (sha256-checked, no sudo; `-n` dry run, `-f` reinstall/upgrade). `install_tools.sh` uses it when Homebrew is missing
   - `clamshell-awake` — keep a MacBook awake with the lid closed on AC only (root LaunchDaemon flips `pmset disablesleep` with the power source; macOS only; `on`, `off`, `status`; `on`/`off` need sudo)
 
 ## dotAgents Setup
